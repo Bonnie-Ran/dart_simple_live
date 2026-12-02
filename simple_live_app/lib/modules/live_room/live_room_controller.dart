@@ -243,6 +243,13 @@ class LiveRoomController extends PlayerController
   final autoExitSource = AutoExitSource.none.obs;
   bool _autoExitCompleting = false;
 
+  /// 定时关闭到点确认弹窗剩余秒数（15 秒内未选择则按原流程退出）
+  final autoExitConfirmRemaining = 15.obs;
+  static const int _autoExitConfirmSeconds = 15;
+  Timer? _autoExitConfirmTimer;
+  bool _autoExitConfirmShowing = false;
+  VoidCallback? _autoExitConfirmRepeatAction;
+
   /// 设置的自动关闭时长，单位分钟
   var autoExitMinutes = 60.obs;
 
@@ -1393,7 +1400,7 @@ class LiveRoomController extends PlayerController
     final delay =
         deadline.difference(DateTime.now()) + const Duration(milliseconds: 80);
     if (delay <= Duration.zero) {
-      unawaited(_completeAutoExit());
+      _beginAutoExitConfirm(onRepeat: _restartAutoExitSession);
       return;
     }
     _autoExitDeadlineTimer = Timer(delay, () {
@@ -1424,7 +1431,7 @@ class LiveRoomController extends PlayerController
     countdown.value = remaining == Duration.zero ? 0 : remaining.inSeconds + 1;
 
     if (_autoExitSession.isDue(now)) {
-      unawaited(_completeAutoExit());
+      _beginAutoExitConfirm(onRepeat: _restartAutoExitSession);
       return;
     }
     _scheduleAutoExitDeadline();
@@ -1528,6 +1535,101 @@ class LiveRoomController extends PlayerController
     countdown.value = 0;
   }
 
+  // ── 定时关闭到点确认弹窗 ──────────────────────────────
+  // 到点后不再直接退出：先弹 15 秒提醒，"重复"按上次生效时长重新倒计时，
+  // "关闭"或超时未选择则走原退出流程。弹窗期间直播画面保持播放。
+
+  void _beginAutoExitConfirm({required VoidCallback onRepeat}) {
+    if (_autoExitCompleting || _roomDisposed || _autoExitConfirmShowing) {
+      return;
+    }
+    _autoExitConfirmShowing = true;
+    _autoExitConfirmRepeatAction = onRepeat;
+    autoExitConfirmRemaining.value = _autoExitConfirmSeconds;
+    Log.i("定时关闭到点，弹出确认提醒");
+    unawaited(_showAutoExitConfirmDialog());
+    _autoExitConfirmTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) {
+        final remain = autoExitConfirmRemaining.value - 1;
+        if (remain > 0) {
+          autoExitConfirmRemaining.value = remain;
+          return;
+        }
+        _resolveAutoExitConfirm(repeat: false);
+      },
+    );
+  }
+
+  Future<void> _showAutoExitConfirmDialog() async {
+    await Get.dialog<void>(
+      PopScope(
+        // 屏蔽系统返回键，决策只能通过"重复"/"关闭"按钮或 15 秒超时
+        canPop: false,
+        child: AlertDialog(
+          title: const Text("定时关闭"),
+          content: Obx(
+            () => Text(
+                "定时时间已到，将在 ${autoExitConfirmRemaining.value} 秒后关闭应用。"),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => _resolveAutoExitConfirm(repeat: true),
+              child: const Text("重复"),
+            ),
+            TextButton(
+              onPressed: () => _resolveAutoExitConfirm(repeat: false),
+              child: const Text("关闭"),
+            ),
+          ],
+        ),
+      ),
+      barrierDismissible: false,
+    );
+  }
+
+  void _resolveAutoExitConfirm({required bool repeat}) {
+    if (!_autoExitConfirmShowing) {
+      return;
+    }
+    _autoExitConfirmShowing = false;
+    _cancelAutoExitConfirmTimer();
+    final repeatAction = _autoExitConfirmRepeatAction;
+    _autoExitConfirmRepeatAction = null;
+    if (Get.isDialogOpen == true) {
+      Get.back<void>();
+    }
+    if (repeat) {
+      repeatAction?.call();
+    } else {
+      unawaited(_completeAutoExit());
+    }
+  }
+
+  void _cancelAutoExitConfirmTimer() {
+    _autoExitConfirmTimer?.cancel();
+    _autoExitConfirmTimer = null;
+  }
+
+  /// 按当前生效的时长（房间覆盖优先于全局）重新开始定时关闭倒计时
+  void _restartAutoExitSession() {
+    final now = DateTime.now();
+    if (autoExitSource.value == AutoExitSource.roomOverride) {
+      _autoExitSession.startRoomOverride(
+        now: now,
+        minutes: autoExitMinutes.value,
+      );
+    } else {
+      _autoExitSession.startGlobal(
+        now: now,
+        minutes: autoExitMinutes.value,
+      );
+    }
+    autoExitSource.value = _autoExitSession.source;
+    Log.i("定时关闭已重复，将在${autoExitMinutes.value}分钟后关闭");
+    _startAutoExitTicker();
+  }
+
   // ── 听直播模式 ──────────────────────────────────────────
   // 禁用视频轨只留音频（省电省流量），页面隐藏弹幕与视频，
   // Android 前台服务无条件保持（不依赖"允许后台播放"设置）。
@@ -1617,7 +1719,9 @@ class LiveRoomController extends PlayerController
         _listenExitTimer = null;
         listenExitCountdown.value = 0;
         Log.i("听直播定时关闭到点");
-        unawaited(_completeAutoExit());
+        _beginAutoExitConfirm(
+          onRepeat: () => setListenExitTimer(listenExitTotalMinutes.value),
+        );
         return;
       }
       listenExitCountdown.value = remain;
@@ -1701,6 +1805,14 @@ class LiveRoomController extends PlayerController
     liveRoomRecommendationScrollController.dispose();
     _cancelAutoExitTimers();
     _autoExitSession.stop();
+    _cancelAutoExitConfirmTimer();
+    if (_autoExitConfirmShowing) {
+      _autoExitConfirmShowing = false;
+      _autoExitConfirmRepeatAction = null;
+      if (Get.isDialogOpen == true) {
+        Get.back<void>();
+      }
+    }
     _superChatRefreshTimer?.cancel();
     _liveEventFlowTimer?.cancel();
     _onlineRefreshTimer?.cancel();
